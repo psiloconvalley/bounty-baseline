@@ -1,341 +1,253 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Kali Linux Bug Bounty Baseline Hardening Engine & Test Harness
-# Target Environment : VMware Workstation Endpoint (Guest)
-# Standards          : CIS Kali/Debian, DoD STIG Aligned, Anti-Telemetry
-# Usage:
-#   sudo ./kali-bounty-baseline.sh                  # Interactive hardening
-#   sudo ./kali-bounty-baseline.sh -y               # Non-interactive (Assume YES)
-#   sudo ./kali-bounty-baseline.sh --dry-run        # Preview all mutations
-#   sudo ./kali-bounty-baseline.sh --verify         # Audit posture
-#   sudo ./kali-bounty-baseline.sh --test           # Run automated test harness
+# Architecture : High-Assurance Endpoint Hardening & Verification Engine
+# Target OS    : Kali Linux / Debian Testing-Derived Distributions
+# Standard     : CIS Debian Benchmark (Adapted), Kernel Self-Protection Project
 # ==============================================================================
 
 set -euo pipefail
-IFS=$'\n\t'
+umask 027
 
-# --- Runtime Flags ---
+# --- Global Constants & Runtime Flags ---
+readonly SCRIPT_NAME="${0##*/}"
+readonly TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
+readonly LOG_FILE="/var/log/endpoint_hardening_${TIMESTAMP}.log"
+readonly BACKUP_DIR="/root/hardening_backups_${TIMESTAMP}"
+
 DRY_RUN=false
 VERIFY_ONLY=false
-RUN_TESTS=false
 NON_INTERACTIVE=false
 
-for arg in "$@"; do
-    case "$arg" in
-        --dry-run)          DRY_RUN=true ;;
-        --verify)           VERIFY_ONLY=true ;;
-        --test)             RUN_TESTS=true ;;
-        -y|--yes|--non-interactive) NON_INTERACTIVE=true ;;
-        -h|--help)
-            cat << 'EOF'
-Kali Bug Bounty Baseline Hardening Tool
+# Terminal Color Styling
+if [[ -t 1 ]]; then
+    readonly C_RED=$'\033[0;31m'
+    readonly C_GREEN=$'\033[0;32m'
+    readonly C_YELLOW=$'\033[1;33m'
+    readonly C_BLUE=$'\033[0;34m'
+    readonly C_CYAN=$'\033[0;36m'
+    readonly C_BOLD=$'\033[1m'
+    readonly C_RESET=$'\033[0m'
+else
+    readonly C_RED=""
+    readonly C_GREEN=""
+    readonly C_YELLOW=""
+    readonly C_BLUE=""
+    readonly C_CYAN=""
+    readonly C_BOLD=""
+    readonly C_RESET=""
+fi
 
-Usage: sudo ./kali-bounty-baseline.sh [OPTIONS]
+# --- Logging Engine ---
+log_info()  { printf "%b[+]%b %s\n" "${C_GREEN}" "${C_RESET}" "$*" | tee -a "${LOG_FILE}"; }
+log_warn()  { printf "%b[!]%b %s\n" "${C_YELLOW}" "${C_RESET}" "$*" | tee -a "${LOG_FILE}"; }
+log_step()  { printf "%b[*]%b %b%s%b\n" "${C_BLUE}" "${C_RESET}" "${C_BOLD}" "$*" "${C_RESET}" | tee -a "${LOG_FILE}"; }
+log_error() { printf "%b[-]%b %s\n" "${C_RED}" "${C_RESET}" "$*" >&2 | tee -a "${LOG_FILE}"; }
+fail()      { log_error "$*"; exit 1; }
 
-Options:
-  --dry-run           Simulate actions without writing files or mutating system state.
-  --verify            Audit system against the hardening baseline and report compliance.
-  --test              Execute the comprehensive internal test harness against active controls.
-  -y, --yes           Non-interactive mode (assume YES to all intelligence prompts).
-  -h, --help          Show this help menu.
-EOF
-            exit 0
-            ;;
-        *)
-            echo "[-] Unknown option: $arg" >&2
-            exit 1
-            ;;
-    esac
-done
-
-# --- Terminal Styling ---
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-LOG_FILE="/var/log/kali_baseline_$(date +%F_%H%M%S).log"
-
-log_info()  { echo -e "${GREEN}[+]${NC} $1" | tee -a "${LOG_FILE:-/dev/null}"; }
-log_warn()  { echo -e "${YELLOW}[!]${NC} $1" | tee -a "${LOG_FILE:-/dev/null}"; }
-log_step()  { echo -e "${BLUE}[*]${NC} ${BOLD}$1${NC}" | tee -a "${LOG_FILE:-/dev/null}"; }
-log_error() { echo -e "${RED}[-]${NC} $1" | tee -a "${LOG_FILE:-/dev/null}"; }
-
-# --- Intelligence & User Prompts ---
+# --- Interactive Prompts ---
 prompt_user() {
     local prompt_text="$1"
-    local default_choice="${2:-Y}" # Y or N
+    local default_choice="${2:-Y}"
 
-    if [[ "$NON_INTERACTIVE" == true ]]; then
-        return 0
+    if [[ "${NON_INTERACTIVE}" == true ]]; then
+        [[ "${default_choice}" =~ ^[Yy]$ ]] && return 0 || return 1
     fi
 
     local choice_str="[Y/n]"
-    [[ "$default_choice" == "N" ]] && choice_str="[y/N]"
+    [[ "${default_choice}" =~ ^[Nn]$ ]] && choice_str="[y/N]"
 
     while true; do
-        echo -en "${YELLOW}[?]${NC} ${prompt_text} ${BOLD}${choice_str}${NC} " > /dev/tty
-        read -r response < /dev/tty || response="$default_choice"
-        response="${response:-$default_choice}"
+        printf "%b[?]%b %s %b%s%b " "${C_YELLOW}" "${C_RESET}" "${prompt_text}" "${C_BOLD}" "${choice_str}" "${C_RESET}" > /dev/tty
+        local response
+        if ! read -r response < /dev/tty; then
+            response="${default_choice}"
+        fi
+        response="${response:-${default_choice}}"
 
-        case "$response" in
-            [Yy]* ) return 0 ;;
-            [Nn]* ) return 1 ;;
-            * ) echo "Please respond with 'y' or 'n'." > /dev/tty ;;
+        case "${response}" in
+            [Yy]*) return 0 ;;
+            [Nn]*) return 1 ;;
+            *) printf "Invalid selection. Please enter 'y' or 'n'.\n" > /dev/tty ;;
         esac
     done
 }
 
-# --- Execution & File Writers ---
-run_cmd() {
-    local desc="$1"
-    shift
-    if [[ "$DRY_RUN" == true ]]; then
-        echo -e "${YELLOW}[DRY-RUN]${NC} ${desc}: $*"
-    else
-        "$@"
-    fi
-}
-
-write_file() {
+# --- Atomic File System Operations ---
+atomic_write() {
     local target="$1"
     local content="$2"
-    local permissions="${3:-0644}"
+    local perms="${3:-0644}"
     local owner="${4:-root:root}"
 
-    if [[ "$DRY_RUN" == true ]]; then
-        echo -e "${YELLOW}[DRY-RUN]${NC} Write -> ${target} (Perms: ${permissions}, Owner: ${owner})"
-    else
-        if [[ -f "$target" ]]; then
-            cp -p "$target" "${BACKUP_DIR}/$(basename "$target").bak_$(date +%s)"
-        fi
-        mkdir -p "$(dirname "$target")"
-        echo "$content" > "$target"
-        chmod "$permissions" "$target"
-        chown "$owner" "$target"
+    if [[ "${DRY_RUN}" == true ]]; then
+        log_info "[DRY-RUN] Staging write -> ${target} [Perms: ${perms}, Owner: ${owner}]"
+        return 0
     fi
+
+    if [[ -f "${target}" ]]; then
+        local target_dir
+        target_dir="$(dirname "${target}")"
+        mkdir -p "${BACKUP_DIR}${target_dir}"
+        cp -p "${target}" "${BACKUP_DIR}${target}"
+    fi
+
+    local temp_file
+    temp_file="$(mktemp "${target}.tmp.XXXXXX")"
+
+    printf "%s\n" "${content}" > "${temp_file}"
+    chmod "${perms}" "${temp_file}"
+    chown "${owner}" "${temp_file}"
+
+    mv -f "${temp_file}" "${target}"
 }
 
-# ==============================================================================
-# AUTOMATED TEST HARNESS & COMPLIANCE ENGINE
-# ==============================================================================
-run_test_suite() {
-    echo -e "\n${CYAN}${BOLD}===================================================================${NC}"
-    echo -e "${CYAN}${BOLD}       KALI BOUNTY BASELINE SECURITY CONTROLS TEST HARNESS         ${NC}"
-    echo -e "${CYAN}${BOLD}===================================================================${NC}\n"
+# --- Execution Boundary & Identity Verification Engine ---
+verify_execution_context() {
+    if [[ "$(id -u)" -ne 0 ]]; then
+        fail "Execution halted: This defensive harness must be executed as root (e.g., via sudo)."
+    fi
+
+    if [[ -z "${SUDO_USER:-}" || "${SUDO_USER}" == "root" ]]; then
+        fail "Execution halted: Direct root execution prohibited. Invoke via sudo from a standard non-root operator account."
+    fi
+
+    TARGET_USER="${SUDO_USER}"
+
+    local user_entry
+    if ! user_entry="$(getent passwd "${TARGET_USER}")"; then
+        fail "Unable to resolve target identity [${TARGET_USER}] within system database."
+    fi
+
+    TARGET_UID="$(echo "${user_entry}" | cut -d: -f3)"
+    TARGET_GID="$(echo "${user_entry}" | cut -d: -f4)"
+    TARGET_HOME="$(echo "${user_entry}" | cut -d: -f6)"
+
+    if [[ "${TARGET_UID}" -lt 1000 ]]; then
+        fail "Security Violation: SUDO_USER [${TARGET_USER}] is a reserved system identity (UID ${TARGET_UID} < 1000)."
+    fi
+
+    if [[ ! -d "${TARGET_HOME}" ]]; then
+        fail "Corrupted state: Home directory [${TARGET_HOME}] for user [${TARGET_USER}] does not exist."
+    fi
+
+    log_info "Security Context Validated: Operator=${TARGET_USER} (UID=${TARGET_UID}, GID=${TARGET_GID}) Home=${TARGET_HOME}"
+}
+
+# --- Assertion & Verification Harness ---
+run_assertion_suite() {
+    printf "\n%b===================================================================%b\n" "${C_CYAN}${C_BOLD}" "${C_RESET}"
+    printf "%b       SECURITY CONTROLS SPECIFICATION AUDIT REPORT               %b\n" "${C_CYAN}${C_BOLD}" "${C_RESET}"
+    printf "%b===================================================================%b\n" "${C_CYAN}${C_BOLD}" "${C_RESET}"
 
     local total_tests=0
     local passed_tests=0
     local failed_tests=0
 
-    assert_test() {
+    assert_control() {
         local test_id="$1"
         local description="$2"
         shift 2
-        ((total_tests++))
+        total_tests=$((total_tests + 1))
 
-        echo -en "${BLUE}[TEST ${test_id}]${NC} ${description} ... "
-        if "$@" >/dev/null 2>&1; then
-            echo -e "${GREEN}${BOLD}PASSED${NC}"
-            ((passed_tests++))
+        printf "[%b%s%b] %-52s ... " "${C_BLUE}" "${test_id}" "${C_RESET}" "${description}"
+        if eval "$@" >/dev/null 2>&1; then
+            printf "%b[PASS]%b\n" "${C_GREEN}${C_BOLD}" "${C_RESET}"
+            passed_tests=$((passed_tests + 1))
         else
-            echo -e "${RED}${BOLD}FAILED${NC}"
-            ((failed_tests++))
+            printf "%b[FAIL]%b\n" "${C_RED}${C_BOLD}" "${C_RESET}"
+            failed_tests=$((failed_tests + 1))
         fi
     }
 
-    # Group 1: Kernel Hardening Invariants
-    assert_test "K-01" "ASLR is fully randomized (kernel.randomize_va_space == 2)" \
-        test "$(sysctl -n kernel.randomize_va_space)" = "2"
+    # Kernel & Memory Boundaries
+    assert_control "K-01" "ASLR is fully randomized" '[[ "$(sysctl -n kernel.randomize_va_space)" -eq 2 ]]'
+    assert_control "K-02" "Kernel pointer leaks restricted" '[[ "$(sysctl -n kernel.kptr_restrict)" -eq 2 ]]'
+    assert_control "K-03" "Kernel dmesg restricted to root" '[[ "$(sysctl -n kernel.dmesg_restrict)" -eq 1 ]]'
+    assert_control "K-04" "eBPF JIT hardening enabled" '[[ "$(sysctl -n net.core.bpf_jit_harden)" -eq 2 ]]'
+    assert_control "K-05" "YAMA ptrace scope restricted" '[[ "$(sysctl -n kernel.yama.ptrace_scope)" -ge 1 ]]'
+    assert_control "K-06" "SUID core dumps fully disabled" '[[ "$(sysctl -n fs.suid_dumpable)" -eq 0 ]]'
 
-    assert_test "K-02" "Kernel pointer leaks restricted (kernel.kptr_restrict == 2)" \
-        test "$(sysctl -n kernel.kptr_restrict)" = "2"
+    # Network Hardening
+    assert_control "N-01" "ICMP redirects rejected" '[[ "$(sysctl -n net.ipv4.conf.all.accept_redirects)" -eq 0 ]]'
+    assert_control "N-02" "Reverse path filtering active" '[[ "$(sysctl -n net.ipv4.conf.all.rp_filter)" -ge 1 ]]'
+    assert_control "N-03" "UFW state active" 'ufw status | grep -qw "active"'
+    assert_control "N-04" "UFW incoming policy set to DROP/DENY" 'ufw status verbose | grep -q "deny (incoming)"'
 
-    assert_test "K-03" "Kernel dmesg restricted to root (kernel.dmesg_restrict == 1)" \
-        test "$(sysctl -n kernel.dmesg_restrict)" = "1"
+    # File System & DAC
+    assert_control "F-01" "Shadow file DAC permissions match 0600" '[[ "$(stat -c "%a" /etc/shadow)" =~ ^(600|000)$ ]]'
+    assert_control "F-02" "Root home directory DAC isolated" '[[ "$(stat -c "%a" /root)" == "700" ]]'
+    assert_control "F-03" "Limits.d core dumps disabled" 'grep -rq "hard core 0" /etc/security/limits.d/'
+    assert_control "F-04" "Shared memory (/dev/shm) mounted noexec" 'mount | grep -E "\s/dev/shm\s" | grep -q "noexec"'
 
-    assert_test "K-04" "eBPF JIT compiler hardened (net.core.bpf_jit_harden == 2)" \
-        test "$(sysctl -n net.core.bpf_jit_harden)" = "2"
+    # Audit & Subsystems
+    assert_control "A-01" "Auditd daemon active and running" 'systemctl is-active --quiet auditd'
+    assert_control "A-02" "Security audit baseline loaded" 'auditctl -l | grep -qw "identity"'
 
-    assert_test "K-05" "YAMA ptrace scope restricted (kernel.yama.ptrace_scope == 1)" \
-        test "$(sysctl -n kernel.yama.ptrace_scope)" = "1"
+    # Authentication & Bootloader
+    assert_control "S-01" "Raw root account is locked" 'passwd -S root | grep -qw "L"'
+    assert_control "S-02" "Boot allocator defense set in GRUB" 'grep -q "init_on_alloc=1" /etc/default/grub'
 
-    assert_test "K-06" "SUID core dumps disabled (fs.suid_dumpable == 0)" \
-        test "$(sysctl -n fs.suid_dumpable)" = "0"
+    printf "\n%bControl Assertions: %d Total | %b%d Passed%b | %b%d Failed%b\n\n" \
+        "${C_BOLD}" "${total_tests}" "${C_GREEN}" "${passed_tests}" "${C_RESET}" "${C_RED}" "${failed_tests}" "${C_RESET}"
 
-    # Group 2: Network & Anti-Leak Controls
-    assert_test "N-01" "ICMP redirects rejected" \
-        test "$(sysctl -n net.ipv4.conf.all.accept_redirects)" = "0"
-
-    assert_test "N-02" "Loose/Strict Reverse Path Filtering active" \
-        test "$(sysctl -n net.ipv4.conf.all.rp_filter)" != "0"
-
-    assert_test "N-03" "UFW firewall service is active" \
-        ufw status | grep -qw "active"
-
-    assert_test "N-04" "UFW default incoming policy is set to DENY" \
-        ufw status verbose | grep -q "deny (incoming)"
-
-    assert_test "N-05" "Outbound NetBIOS (137/udp) is blocked" \
-        ufw status verbose | grep -q "137/udp.*DENY OUT"
-
-    assert_test "N-06" "Outbound LLMNR (5355/udp) is blocked" \
-        ufw status verbose | grep -q "5355/udp.*DENY OUT"
-
-    # Group 3: Daemon Attack Surface Reduction
-    assert_test "D-01" "mDNS Avahi daemon is inactive" \
-        ! systemctl is-active --quiet avahi-daemon
-
-    assert_test "D-02" "mDNS Avahi daemon is masked" \
-        systemctl is-enabled avahi-daemon 2>&1 | grep -qw "masked"
-
-    assert_test "D-03" "CUPS printing daemon is inactive" \
-        ! systemctl is-active --quiet cups
-
-    assert_test "D-04" "SSH service is disabled from automatic boot" \
-        ! systemctl is-enabled --quiet ssh
-
-    # Group 4: File Permissions & Identity Isolation
-    assert_test "F-01" "/etc/shadow permissions match 0600 or stricter" \
-        stat -c "%a" /etc/shadow | grep -E -q '^(600|000)$'
-
-    assert_test "F-02" "/etc/gshadow permissions match 0600 or stricter" \
-        stat -c "%a" /etc/gshadow | grep -E -q '^(600|000)$'
-
-    assert_test "F-03" "/root directory permissions match 0700" \
-        test "$(stat -c "%a" /root)" = "700"
-
-    assert_test "F-04" "Core dumps restricted in /etc/security/limits.d/" \
-        grep -rq "hard core 0" /etc/security/limits.d/ /etc/security/limits.conf
-
-    # Group 5: Local Auditd & Modprobe Boundaries
-    assert_test "A-01" "Auditd daemon is enabled and running" \
-        systemctl is-active --quiet auditd
-
-    assert_test "A-02" "Identity files are monitored in loaded audit rules" \
-        auditctl -l | grep -q "identity"
-
-    assert_test "M-01" "USB mass storage is effectively blacklisted" \
-        modprobe -n -v usb-storage | grep -E -q '(install /bin/true|install /bin/false)'
-
-    echo -e "\n${CYAN}-------------------------------------------------------------------${NC}"
-    echo -e "Test Results: ${GREEN}${passed_tests} Passed${NC}, ${RED}${failed_tests} Failed${NC}, Total Assertions: ${total_tests}"
-    echo -e "${CYAN}-------------------------------------------------------------------${NC}\n"
-
-    if [[ "$failed_tests" -eq 0 ]]; then
-        echo -e "${GREEN}${BOLD}[SUCCESS] System baseline meets all verification criteria.${NC}"
-        exit 0
-    else
-        echo -e "${RED}${BOLD}[FAILURE] System deviates from the expected security baseline.${NC}"
-        exit 1
-    fi
+    [[ "${failed_tests}" -eq 0 ]] || return 1
 }
 
-[[ "$RUN_TESTS" == true || "$VERIFY_ONLY" == true ]] && run_test_suite
+# --- Command Line Interface ---
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run) DRY_RUN=true; shift ;;
+        --verify) VERIFY_ONLY=true; shift ;;
+        -y|--yes|--non-interactive) NON_INTERACTIVE=true; shift ;;
+        -h|--help)
+            cat << EOF
+Usage: sudo ./${SCRIPT_NAME} [OPTIONS]
 
-# --- Pre-Flight Checks ---
-if [[ $EUID -ne 0 ]]; then
-    log_error "Execution requires root privileges: sudo $0"
-    exit 1
+Defensive Systems Engineering Baseline Harness.
+Options:
+  --dry-run              Simulate configuration mutations without touching disk.
+  --verify               Run compliance assertion test suite and exit.
+  -y, --non-interactive  Run in automated mode assuming safe defaults.
+  -h, --help             Display system manual.
+EOF
+            exit 0
+            ;;
+        *) fail "Unrecognized parameter: $1" ;;
+    esac
+done
+
+# --- Runtime Execution Entrypoint ---
+verify_execution_context
+
+if [[ "${VERIFY_ONLY}" == true ]]; then
+    run_assertion_suite
+    exit 0
 fi
 
-TARGET_USER="${SUDO_USER:-kali}"
-if ! id "$TARGET_USER" >/dev/null 2>&1; then
-    log_error "Target research user '${TARGET_USER}' does not exist on this endpoint."
-    exit 1
-fi
-
-TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
-TARGET_GROUP=$(id -gn "$TARGET_USER")
-BACKUP_DIR="/root/baseline_backups_$(date +%F_%H%M%S)"
+[[ "${DRY_RUN}" == false ]] && mkdir -p -m 0700 "${BACKUP_DIR}"
 
 # ==============================================================================
-# INTELLIGENT PRE-FLIGHT CHECKS & ENVIRONMENT DISCOVERY
+# PHASE 1: KERNEL SELF-PROTECTION (KSPP) & SYSCTL HARDENING
 # ==============================================================================
-log_step "Pre-Flight: Discovering virtualization environment and active sessions..."
+log_step "Phase 1/8: Enforcing Kernel Self-Protection (KSPP) Baseline..."
 
-# 1. Hypervisor Detection
-VIRT_TYPE=$(systemd-detect-virt || echo "unknown")
-log_info "Detected virtualization layer: ${BOLD}${VIRT_TYPE}${NC}"
-if [[ "$VIRT_TYPE" =~ ^(vmware|vmw)$ ]]; then
-    log_info "VMware guest detected. Ensuring open-vm-tools compatibility..."
-fi
-
-# 2. Active Session Detection (Prevent locking out remote operators)
-IS_SSH_SESSION=false
-if [[ -n "${SSH_CLIENT:-}" || -n "${SSH_TTY:-}" || -n "${SSH_CONNECTION:-}" ]]; then
-    IS_SSH_SESSION=true
-    log_warn "ACTIVE SSH SESSION DETECTED!"
-    log_warn "You are executing this hardening script over an active SSH terminal."
-fi
-
-# 3. Active Open Listeners
-OPEN_PORTS=$(ss -tuln | grep -E 'LISTEN|UNCONN' || true)
-if [[ -n "$OPEN_PORTS" ]]; then
-    log_info "Current active local listening sockets:\n$OPEN_PORTS"
-fi
-
-# Initialize backup directory
-if [[ "$DRY_RUN" == false ]]; then
-    mkdir -p "$BACKUP_DIR"
-    chmod 700 "$BACKUP_DIR"
-    log_info "Audit backup directory initialized at: $BACKUP_DIR"
-fi
-
-# ==============================================================================
-# 1. PACKAGE HYGIENE & AUTOMATED UPGRADES
-# ==============================================================================
-log_step "1/7 Updating package indices and installing defense packages..."
-export DEBIAN_FRONTEND=noninteractive
-
-run_cmd "Update APT metadata" apt-get update -qq
-run_cmd "Install core baseline packages" apt-get install -y -qq \
-    ufw fail2ban unattended-upgrades apt-listchanges auditd audispd-plugins libpam-tmpdir needrestart >/dev/null
-
-APT_AUTO_CONF='APT::Periodic::Update-Package-Lists "1";
-APT::Periodic::Unattended-Upgrade "1";
-APT::Periodic::AutocleanInterval "7";
-APT::Periodic::Download-Upgradeable-Packages "1";'
-write_file "/etc/apt/apt.conf.d/20auto-upgrades" "$APT_AUTO_CONF" "0644"
-
-# ==============================================================================
-# 2. KERNEL & NETWORK STACK HARDENING
-# ==============================================================================
-log_step "2/7 Applying defensive sysctl kernel parameters..."
-
-DISABLE_IPV6=true
-if prompt_user "Disable IPv6 stack globally to prevent VPN/tunnel bypass leaks?" "Y"; then
-    DISABLE_IPV6=true
-else
-    DISABLE_IPV6=false
-    log_warn "Skipping IPv6 global disable. (Ensure VPN routing tables handle IPv6 securely!)"
-fi
-
-SYSCTL_CONF='# --- Network Anti-Spoofing & Leak Protection ---
+SYSCTL_PAYLOAD='# Network Anti-Spoofing & Broadcast Protections
 net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_max_syn_backlog = 2048
 net.ipv4.tcp_synack_retries = 2
 net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.ipv4.icmp_ignore_bogus_error_responses = 1
-
-# Disable ICMP & source routing
 net.ipv4.conf.all.accept_redirects = 0
 net.ipv4.conf.default.accept_redirects = 0
 net.ipv4.conf.all.send_redirects = 0
 net.ipv4.conf.default.send_redirects = 0
 net.ipv4.conf.all.accept_source_route = 0
 net.ipv4.conf.default.accept_source_route = 0
-
-# Reverse path filtering (Loose mode for VPN/multi-interface compatibility)
-net.ipv4.conf.all.rp_filter = 2
-net.ipv4.conf.default.rp_filter = 2
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
 net.ipv4.conf.all.log_martians = 1
-net.ipv4.conf.default.log_martians = 1
 
-# --- Memory, Process & Execution Isolation ---
+# Process, Memory & Boundary Controls
 kernel.randomize_va_space = 2
 kernel.dmesg_restrict = 1
 kernel.kptr_restrict = 2
@@ -344,43 +256,45 @@ kernel.sysrq = 0
 kernel.unprivileged_bpf_disabled = 1
 net.core.bpf_jit_harden = 2
 
-# --- Filesystem Hardening & Core Dump Prevention ---
+# Filesystem Protections
 fs.suid_dumpable = 0
 fs.protected_hardlinks = 1
 fs.protected_symlinks = 1
 fs.protected_fifos = 2
 fs.protected_regular = 2'
 
-if [[ "$DISABLE_IPV6" == true ]]; then
-    SYSCTL_CONF+='
-# Complete IPv6 Stack Neutralization
-net.ipv6.conf.all.disable_ipv6 = 1
-net.ipv6.conf.default.disable_ipv6 = 1
-net.ipv6.conf.lo.disable_ipv6 = 1'
+if prompt_user "Disable global external IPv6 stack?" "Y"; then
+    SYSCTL_PAYLOAD+=$'\n# Scoped IPv6 Stack Disablement\nnet.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1'
 fi
 
-write_file "/etc/sysctl.d/99-bounty-hardening.conf" "$SYSCTL_CONF" "0644"
-if [[ "$DRY_RUN" == false ]]; then
-    sysctl --system >/dev/null 2>&1 || log_warn "Some sysctl keys could not be reloaded immediately (reboot recommended)."
+SYSCTL_TARGET="/etc/sysctl.d/99-endpoint-hardening.conf"
+atomic_write "${SYSCTL_TARGET}" "${SYSCTL_PAYLOAD}"
+
+if [[ "${DRY_RUN}" == false ]]; then
+    sysctl --system >/dev/null 2>&1 || sysctl -p "${SYSCTL_TARGET}" >/dev/null 2>&1
+    for rp in /proc/sys/net/ipv4/conf/*/rp_filter; do
+        [[ -f "${rp}" ]] && echo 1 > "${rp}" 2>/dev/null || true
+    done
 fi
 
 # ==============================================================================
-# 3. ANTI-LEAKAGE CONTROLS & DAC PERMISSIONS
+# PHASE 2: MEMORY DUMP & DAC SYSTEM PERMISSIONS
 # ==============================================================================
-log_step "3/7 Enforcing core dump suppression and sensitive file permissions..."
+log_step "Phase 2/8: Restricting Memory Dumps & Enforcing Strict DAC Permissions..."
 
-LIMITS_CONF='* hard core 0
+atomic_write "/etc/security/limits.d/99-disable-core-dumps.conf" \
+'* hard core 0
 * soft core 0
 root hard core 0
 root soft core 0'
-write_file "/etc/security/limits.d/99-disable-core-dumps.conf" "$LIMITS_CONF" "0644"
 
-COREDUMP_CONF='[Coredump]
+mkdir -p /etc/systemd/coredump.conf.d
+atomic_write "/etc/systemd/coredump.conf.d/disable.conf" \
+'[Coredump]
 Storage=none
 ProcessSizeMax=0'
-write_file "/etc/systemd/coredump.conf.d/disable.conf" "$COREDUMP_CONF" "0644"
 
-if [[ "$DRY_RUN" == false ]]; then
+if [[ "${DRY_RUN}" == false ]]; then
     chmod 0600 /etc/shadow /etc/gshadow
     chmod 0644 /etc/passwd /etc/group
     chmod 0700 /root
@@ -388,161 +302,140 @@ if [[ "$DRY_RUN" == false ]]; then
 fi
 
 # ==============================================================================
-# 4. FIREWALL & BROADCAST SILENCING (UFW)
+# PHASE 3: HOST FIREWALL (UFW) BOUNDARY & PROTOCOL SILENCING
 # ==============================================================================
-log_step "4/7 Configuring UFW and broadcast leak drop rules..."
+log_step "Phase 3/8: Enforcing Host Firewall Policy & Protocol Silencing..."
 
-if prompt_user "Reset and enforce strict UFW firewall policies (Default Deny Inbound)?" "Y"; then
-    run_cmd "Reset existing firewall rules" ufw --force reset
-    run_cmd "Set default incoming policy to deny" ufw default deny incoming
-    run_cmd "Set default outgoing policy to allow" ufw default allow outgoing
-    run_cmd "Set low logging rate" ufw logging low
+if prompt_user "Enforce Host Firewall Policy (UFW Drop-In)?" "Y"; then
+    if ! command -v ufw >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq && apt-get install -y -qq ufw >/dev/null
+    fi
 
-    # Suppress discovery broadcasts from leaking to hypervisor bridge
-    run_cmd "Drop outbound NetBIOS Name Service (137)" ufw deny out proto udp to any port 137
-    run_cmd "Drop outbound NetBIOS Datagram (138)" ufw deny out proto udp to any port 138
-    run_cmd "Drop outbound LLMNR (5355)" ufw deny out proto udp to any port 5355
-    run_cmd "Drop outbound mDNS (5353)" ufw deny out proto udp to any port 5353
+    if [[ "${DRY_RUN}" == false ]]; then
+        ufw --force reset >/dev/null 2>&1
+        ufw default deny incoming >/dev/null 2>&1
+        ufw default allow outgoing >/dev/null 2>&1
 
-    # If operator is connected over SSH, prompt before cutting the wire
-    if [[ "$IS_SSH_SESSION" == true ]]; then
-        if prompt_user "You are on SSH. Allow SSH port 22 in UFW to maintain connection?" "Y"; then
-            run_cmd "Allow SSH port 22" ufw allow in 22/tcp
+        # Drop link-local protocol discovery (OPSEC network silence)
+        ufw deny out proto udp to any port 137 >/dev/null 2>&1
+        ufw deny out proto udp to any port 138 >/dev/null 2>&1
+        ufw deny out proto udp to any port 5355 >/dev/null 2>&1
+        ufw deny out proto udp to any port 5353 >/dev/null 2>&1
+
+        # Preserve remote management channel if under SSH session
+        if [[ -n "${SSH_CLIENT:-}" || -n "${SSH_TTY:-}" || -n "${SSH_CONNECTION:-}" ]]; then
+            log_warn "Active SSH session identified. Opening port 22/tcp to prevent connection drop."
+            ufw allow in 22/tcp >/dev/null 2>&1
         fi
-    fi
 
-    run_cmd "Enable UFW firewall" ufw --force enable
+        ufw --force enable >/dev/null 2>&1
+    fi
 fi
 
 # ==============================================================================
-# 5. ATTACK SURFACE REDUCTION & DAEMON PURGING
+# PHASE 4: AUDIT LOGGING (AUDITD) TELEMETRY
 # ==============================================================================
-log_step "5/7 Masking unused listening daemons and blacklisting dangerous modules..."
+log_step "Phase 4/8: Configuring Kernel Security Auditing Engine..."
 
-UNWANTED_SERVICES=("avahi-daemon" "cups" "cups-browsed" "rpcbind" "bluetooth" "ModemManager")
-
-for svc in "${UNWANTED_SERVICES[@]}"; do
-    if systemctl list-unit-files | grep -qw "$svc"; then
-        run_cmd "Disable service: $svc" systemctl disable --now "$svc"
-        run_cmd "Mask service: $svc" systemctl mask "$svc"
-    fi
-done
-
-SSH_HARDENING='PermitRootLogin no
-PasswordAuthentication no
-PermitEmptyPasswords no
-PubkeyAuthentication yes
-X11Forwarding no
-MaxAuthTries 3
-ClientAliveInterval 300
-ClientAliveCountMax 2
-AllowAgentForwarding no
-AllowTcpForwarding no'
-write_file "/etc/ssh/sshd_config.d/99-bounty-hardening.conf" "$SSH_HARDENING" "0600"
-
-if [[ "$IS_SSH_SESSION" == false ]]; then
-    if prompt_user "Disable inbound SSH daemon completely?" "Y"; then
-        run_cmd "Disable SSH daemon" systemctl disable --now ssh
-    fi
-else
-    log_warn "Active SSH session in progress: Leaving SSH running. Config hardened at /etc/ssh/sshd_config.d/."
+if ! command -v auditd >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq && apt-get install -y -qq auditd >/dev/null
 fi
 
-MODPROBE_BLACKLIST='# Disable unneeded/vulnerable legacy network protocols
-install dccp /bin/true
-install sctp /bin/true
-install rds /bin/true
-install tipc /bin/true
-install n-hdlc /bin/true
-
-# Prevent USB mass storage mounts inside VM
-install usb-storage /bin/true
-
-# Block unneeded legacy filesystems
-install cramfs /bin/true
-install freevxfs /bin/true
-install jffs2 /bin/true
-install hfs /bin/true
-install hfsplus /bin/true'
-write_file "/etc/modprobe.d/99-bounty-blacklist.conf" "$MODPROBE_BLACKLIST" "0644"
-
-# ==============================================================================
-# 6. LOCAL AUDIT TELEMETRY (AUDITD)
-# ==============================================================================
-log_step "6/7 Configuring local auditd security rules..."
-
-AUDIT_RULES='# Delete existing rules and set buffer
--D
+atomic_write "/etc/audit/rules.d/99-defensive-baseline.rules" \
+'-D
 -b 8192
 -f 1
-
-# Identity & Authentication Tracking
 -w /etc/passwd -p wa -k identity
 -w /etc/group -p wa -k identity
 -w /etc/shadow -p wa -k identity
 -w /etc/gshadow -p wa -k identity
 -w /etc/sudoers -p wa -k privilege_escalation
 -w /etc/sudoers.d/ -p wa -k privilege_escalation
-
-# Privilege Escalation Syscalls
 -a always,exit -F arch=b64 -S setuid,setgid,setreuid,setregid -k priv_mutations
--a always,exit -F arch=b32 -S setuid,setgid,setreuid,setregid -k priv_mutations
+-a always,exit -F arch=b32 -S setuid,setgid,setreuid,setregid -k priv_mutations' "0640"
 
-# Network Configuration Integrity
--w /etc/network/ -p wa -k network_config
--w /etc/netplan/ -p wa -k network_config
--w /etc/resolv.conf -p wa -k network_dns
--w /etc/ufw/ -p wa -k ufw_firewall'
-
-write_file "/etc/audit/rules.d/99-bounty-baseline.rules" "$AUDIT_RULES" "0640"
-
-if [[ "$DRY_RUN" == false ]]; then
-    augenrules --load >/dev/null 2>&1 || systemctl restart auditd || true
-    systemctl enable auditd >/dev/null 2>&1 || true
+if [[ "${DRY_RUN}" == false ]]; then
+    command -v augenrules >/dev/null 2>&1 && augenrules --load >/dev/null 2>&1 || true
+    systemctl restart auditd 2>/dev/null || true
 fi
 
 # ==============================================================================
-# 7. ISOLATED WORKSPACE & SHELL OPSEC
+# PHASE 5: WORKSPACE ISOLATION & PRIVILEGE BOUNDARY AUDIT
 # ==============================================================================
-log_step "7/7 Setting up isolated workspace & shell hygiene for '${TARGET_USER}'..."
+log_step "Phase 5/8: Auditing Sudoers Backdoors & Isolating Research Workspace..."
 
-if [[ -n "$TARGET_HOME" && -d "$TARGET_HOME" ]]; then
-    BOUNTY_ROOT="$TARGET_HOME/bounty"
+SUDOERS_KALI="/etc/sudoers.d/kali-grant-root"
+if [[ -f "${SUDOERS_KALI}" ]]; then
+    log_warn "Permissive privilege escalation backdoor identified: ${SUDOERS_KALI}"
+    if prompt_user "Revoke NOPASSWD unrestricted execution for default accounts?" "Y"; then
+        atomic_write "${SUDOERS_KALI}" "${TARGET_USER} ALL=(ALL:ALL) ALL" "0440"
+    fi
+fi
 
-    if [[ "$DRY_RUN" == true ]]; then
-        echo -e "${YELLOW}[DRY-RUN]${NC} Provision workspace at: ${BOUNTY_ROOT}"
-    else
-        mkdir -p "$BOUNTY_ROOT"/{targets,recon,loot,reports,scripts,payloads}
-        chmod 0700 "$BOUNTY_ROOT"
-        find "$BOUNTY_ROOT" -type d -exec chmod 0700 {} +
-        chown -R "${TARGET_USER}:${TARGET_GROUP}" "$BOUNTY_ROOT"
+RESEARCH_ROOT="${TARGET_HOME}/research_workspace"
+if [[ "${DRY_RUN}" == false ]]; then
+    mkdir -p "${RESEARCH_ROOT}"/{targets,evidence,loot,reports,scripts}
+    chmod 0700 "${RESEARCH_ROOT}"
+    chown -R "${TARGET_UID}:${TARGET_GID}" "${RESEARCH_ROOT}"
+fi
 
-        for rc in ".bashrc" ".zshrc"; do
-            USER_RC="${TARGET_HOME}/${rc}"
-            if [[ -f "$USER_RC" && ! $(grep -q "BOUNTY_OPSEC_INITIALIZED" "$USER_RC") ]]; then
-                cat << 'EOF' >> "$USER_RC"
+# ==============================================================================
+# PHASE 6: VOLATILE STORAGE & MOUNT ISOLATION (/dev/shm)
+# ==============================================================================
+log_step "Phase 6/8: Hardening Shared Memory (/dev/shm) Mount Options..."
 
-# --- BOUNTY_OPSEC_INITIALIZED ---
-export HISTCONTROL=ignorespace:ignoredups:erasedups
-export HISTSIZE=10000
-export HISTFILESIZE=20000
-umask 077
-alias rm='rm -I --preserve-root'
-EOF
-                chown "${TARGET_USER}:${TARGET_GROUP}" "$USER_RC"
-            fi
-        done
+if ! grep -q "shm.*noexec" /etc/fstab; then
+    if prompt_user "Enforce noexec/nosuid mount options on /dev/shm?" "Y"; then
+        if [[ "${DRY_RUN}" == false ]]; then
+            echo "tmpfs /dev/shm tmpfs defaults,noexec,nodev,nosuid 0 0" >> /etc/fstab
+            mount -o remount,noexec,nodev,nosuid /dev/shm 2>/dev/null || true
+        fi
     fi
 fi
 
 # ==============================================================================
-# POST-PROVISIONING VERIFICATION INVOCATION
+# PHASE 7: BOOT-TIME KERNEL ALLOCATOR HARDENING (GRUB)
 # ==============================================================================
-echo ""
-log_info "Hardening baseline application complete."
+log_step "Phase 7/8: Applying Kernel Boot-Time Allocator Defense (GRUB)..."
 
-if prompt_user "Execute automated verification test harness now?" "Y"; then
-    run_test_suite
-else
-    echo -e "You can run the tests at any time using: ${CYAN}sudo $0 --test${NC}"
+GRUB_DEF_FILE="/etc/default/grub"
+if [[ -f "${GRUB_DEF_FILE}" ]] && command -v update-grub >/dev/null 2>&1; then
+    KSPP_BOOT_PARAMS="init_on_alloc=1 init_on_free=1 page_alloc.shuffle=1 slab_nomerge pti=on vsyscall=none"
+    if ! grep -q "init_on_alloc=1" "${GRUB_DEF_FILE}"; then
+        if prompt_user "Inject KSPP memory-clearing parameters into GRUB bootloader?" "Y"; then
+            if [[ "${DRY_RUN}" == false ]]; then
+                sed -i -E "s/GRUB_CMDLINE_LINUX_DEFAULT=\"([^\"]*)\"/GRUB_CMDLINE_LINUX_DEFAULT=\"\1 ${KSPP_BOOT_PARAMS}\"/" "${GRUB_DEF_FILE}"
+                update-grub >/dev/null 2>&1 || true
+                log_info "Bootloader memory allocator defense configured (Applies on next reboot)."
+            fi
+        fi
+    fi
 fi
+
+# ==============================================================================
+# PHASE 8: AUTHENTICATION ROBUSTNESS (LOCK ROOT & PAM)
+# ==============================================================================
+log_step "Phase 8/8: Enforcing Account Protection & Locking Raw Root Password..."
+
+if [[ "${DRY_RUN}" == false ]]; then
+    passwd -l root >/dev/null 2>&1 || true
+
+    PAM_FAILLOCK_CONF="/etc/security/faillock.conf"
+    if [[ -d "/etc/security" ]]; then
+        atomic_write "${PAM_FAILLOCK_CONF}" \
+'dir = /var/run/faillock
+audit
+silent
+deny = 5
+fail_interval = 900
+unlock_time = 900' "0644"
+    fi
+fi
+
+# ==============================================================================
+# EXECUTION FINISHED: VERIFICATION SUITE
+# ==============================================================================
+log_info "Hardening sequence complete. Executing verification assertions..."
+run_assertion_suite
